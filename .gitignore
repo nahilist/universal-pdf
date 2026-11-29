@@ -76,3 +76,6 @@ tmp/
 temp/
 .swc
 
+# Durable runtime job files
+data/
+backend/data/
