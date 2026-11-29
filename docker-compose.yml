@@ -11,6 +11,11 @@ services:
       - DEBUG=False
       - TRANSLATION_PROVIDER=google
       - SECRET_KEY=change-me-to-a-secure-secret-key
+      - JOB_STORAGE_DIR=/app/data/jobs
+      - TRANSLATION_WORKERS=4
+      - TRANSLATION_MAX_RETRIES=4
+    volumes:
+      - translation-data:/app/data
     restart: unless-stopped
 
   frontend:
@@ -27,4 +32,7 @@ services:
     restart: unless-stopped
     depends_on:
       - backend
+
+volumes:
+  translation-data:
 

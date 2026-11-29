@@ -25,7 +25,9 @@ class Settings(BaseSettings):
             return v.lower() in ("true", "1", "yes", "on")
         return bool(v)
 
-    database_url: str = "postgresql+asyncpg://linguaflow:linguaflow@postgres:5432/linguaflow"
+    database_url: str = (
+        "postgresql+asyncpg://linguaflow:linguaflow@postgres:5432/linguaflow"
+    )
     redis_url: str = "redis://redis:6379/0"
 
     secret_key: str = "change-me-in-production"
@@ -36,6 +38,14 @@ class Settings(BaseSettings):
     max_pages: int = 200
 
     translation_provider: str = "google"
+    translation_chunk_chars: int = 3500
+    translation_workers: int = 4
+    translation_request_timeout_seconds: float = 20.0
+    translation_max_retries: int = 4
+    translation_retry_base_seconds: float = 0.75
+
+    job_storage_dir: str = "data/jobs"
+    job_retention_count: int = 200
 
     clerk_pem_public_key: Optional[str] = None
     clerk_jwks_url: Optional[str] = None

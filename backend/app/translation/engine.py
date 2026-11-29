@@ -1,4 +1,6 @@
 import time
+import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import escape
 from typing import Callable, List, Optional, cast
 
@@ -8,7 +10,11 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 from deep_translator.exceptions import TooManyRequests
 
 from app.core.config import settings
-from app.core.exceptions import PDFInvalidError, TranslationFailedError, TranslationRateLimitError
+from app.core.exceptions import (
+    PDFInvalidError,
+    TranslationFailedError,
+    TranslationRateLimitError,
+)
 from app.schemas.job import LanguageInfo
 
 SUPPORTED_LANGUAGES: List[LanguageInfo] = [
@@ -17,7 +23,9 @@ SUPPORTED_LANGUAGES: List[LanguageInfo] = [
     LanguageInfo(code="es", name="Spanish", native_name="Español", popular=True),
     LanguageInfo(code="fr", name="French", native_name="Français", popular=True),
     LanguageInfo(code="de", name="German", native_name="Deutsch", popular=True),
-    LanguageInfo(code="zh", name="Chinese (Simplified)", native_name="中文", popular=True),
+    LanguageInfo(
+        code="zh", name="Chinese (Simplified)", native_name="中文", popular=True
+    ),
     LanguageInfo(code="ja", name="Japanese", native_name="日本語", popular=True),
     LanguageInfo(code="ar", name="Arabic", native_name="العربية", popular=True),
     LanguageInfo(code="pt", name="Portuguese", native_name="Português", popular=False),
@@ -101,7 +109,9 @@ class TranslationEngine:
             chunks.append("\n".join(current))
         return chunks if chunks else [text[:max_chars]]
 
-    def _translate_google_client(self, text: str, source_lang: str, target_lang: str) -> Optional[str]:
+    def _translate_google_client(
+        self, text: str, source_lang: str, target_lang: str
+    ) -> Optional[str]:
         clean_text = text.strip()
         if not clean_text:
             return text
@@ -113,7 +123,9 @@ class TranslationEngine:
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
             ),
         }
-        chunks = self._chunk_text(clean_text, max_chars=800)
+        # Google accepts substantially more than the old 800-character limit.
+        # Keeping this below 5,000 dramatically reduces request count for books.
+        chunks = self._chunk_text(clean_text, max_chars=4500)
         translated_parts: List[str] = []
 
         for index, chunk in enumerate(chunks):
@@ -125,19 +137,48 @@ class TranslationEngine:
                 "tl": target_lang,
                 "q": chunk,
             }
-            try:
-                resp = requests.get(url, params=params, headers=headers, timeout=10)
-                if resp.status_code != 200:
+            for attempt in range(settings.translation_max_retries + 1):
+                try:
+                    resp = requests.get(
+                        url,
+                        params=params,
+                        headers=headers,
+                        timeout=settings.translation_request_timeout_seconds,
+                    )
+                except requests.RequestException:
+                    if attempt >= settings.translation_max_retries:
+                        return None
+                    self._sleep_before_retry(attempt)
+                    continue
+
+                if resp.status_code == 200:
+                    break
+                if resp.status_code not in (408, 425, 429, 500, 502, 503, 504):
                     return None
+                if attempt >= settings.translation_max_retries:
+                    return None
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    time.sleep(min(float(retry_after), 30.0))
+                else:
+                    self._sleep_before_retry(attempt)
+            else:
+                return None
+
+            try:
                 data = resp.json()
                 if isinstance(data, list):
                     if len(data) > 0 and isinstance(data[0], list):
                         translated_parts.append(
-                            "".join([
-                                item[0]
-                                for item in data
-                                if isinstance(item, list) and item and isinstance(item[0], str)
-                            ])
+                            "".join(
+                                [
+                                    item[0]
+                                    for item in data
+                                    if isinstance(item, list)
+                                    and item
+                                    and isinstance(item[0], str)
+                                ]
+                            )
                         )
                     elif len(data) > 0 and isinstance(data[0], str):
                         translated_parts.append("".join(data))
@@ -151,6 +192,25 @@ class TranslationEngine:
                 return None
 
         return "\n\n".join(translated_parts)
+
+    @staticmethod
+    def _sleep_before_retry(attempt: int) -> None:
+        delay = settings.translation_retry_base_seconds * (2**attempt)
+        time.sleep(min(delay + random.uniform(0, delay * 0.25), 30.0))
+
+    def _translate_with_retries(
+        self, text: str, source_lang: str, target_lang: str
+    ) -> str:
+        last_error: Optional[Exception] = None
+        for attempt in range(settings.translation_max_retries + 1):
+            try:
+                return self.translate_text(text, source_lang, target_lang)
+            except (TranslationRateLimitError, TranslationFailedError) as exc:
+                last_error = exc
+                if attempt >= settings.translation_max_retries:
+                    raise
+                self._sleep_before_retry(attempt)
+        raise TranslationFailedError(f"Translation failed after retries: {last_error}")
 
     def _translate_mymemory(self, text: str, source_lang: str, target_lang: str) -> str:
         clean_text = text.strip()
@@ -167,15 +227,23 @@ class TranslationEngine:
             if index > 0:
                 time.sleep(0.1)
             try:
-                part = MyMemoryTranslator(source=src_mem, target=tgt_mem).translate(chunk)
+                part = MyMemoryTranslator(source=src_mem, target=tgt_mem).translate(
+                    chunk
+                )
                 translated_parts.append(cast(str, part if part is not None else chunk))
             except TooManyRequests as exc:
-                raise TranslationRateLimitError("Translation service rate limit reached. Please wait a moment.") from exc
+                raise TranslationRateLimitError(
+                    "Translation service rate limit reached. Please wait a moment."
+                ) from exc
             except Exception as exc:
                 err_msg = str(exc).lower()
                 if "too many requests" in err_msg or "rate limit" in err_msg:
-                    raise TranslationRateLimitError("Translation service rate limit reached. Please wait a moment.") from exc
-                raise TranslationFailedError(f"Translation service failed: {exc}") from exc
+                    raise TranslationRateLimitError(
+                        "Translation service rate limit reached. Please wait a moment."
+                    ) from exc
+                raise TranslationFailedError(
+                    f"Translation service failed: {exc}"
+                ) from exc
 
         return "\n\n".join(translated_parts)
 
@@ -187,12 +255,16 @@ class TranslationEngine:
         if provider == "mock":
             return f"[{target_lang.upper()}] {text}"
 
-        normalized_source = "auto" if source_lang == "auto" else normalize_language_code(source_lang)
+        normalized_source = (
+            "auto" if source_lang == "auto" else normalize_language_code(source_lang)
+        )
         normalized_target = normalize_language_code(target_lang)
 
         # 1. Primary: High-speed Google Client Extension API (No 429 rate limit, native auto-detect)
         if provider in ("google", "auto"):
-            direct_result = self._translate_google_client(text, normalized_source, normalized_target)
+            direct_result = self._translate_google_client(
+                text, normalized_source, normalized_target
+            )
             if direct_result is not None:
                 return direct_result
 
@@ -204,14 +276,24 @@ class TranslationEngine:
 
         # 3. Third: deep-translator GoogleTranslator
         try:
-            result = GoogleTranslator(source=normalized_source, target=normalized_target).translate(text)
+            result = GoogleTranslator(
+                source=normalized_source, target=normalized_target
+            ).translate(text)
             return cast(str, result if result is not None else text)
         except TooManyRequests as exc:
-            raise TranslationRateLimitError("Translation service rate limit reached. Please wait a moment.") from exc
+            raise TranslationRateLimitError(
+                "Translation service rate limit reached. Please wait a moment."
+            ) from exc
         except Exception as exc:
             err_msg = str(exc).lower()
-            if "too many requests" in err_msg or "rate limit" in err_msg or "429" in err_msg:
-                raise TranslationRateLimitError("Translation service rate limit reached. Please wait a moment.") from exc
+            if (
+                "too many requests" in err_msg
+                or "rate limit" in err_msg
+                or "429" in err_msg
+            ):
+                raise TranslationRateLimitError(
+                    "Translation service rate limit reached. Please wait a moment."
+                ) from exc
             raise TranslationFailedError(f"Translation service failed: {exc}") from exc
 
     def translate_pdf(
@@ -231,26 +313,63 @@ class TranslationEngine:
 
         try:
             page_count = max(len(source_document), 1)
-            for page_number, source_page in enumerate(source_document, start=1):
-                page = output.new_page(width=source_page.rect.width, height=source_page.rect.height)
+            page_chunks: List[List[int]] = []
+            all_chunks: List[str] = []
+
+            # Extract first. Translation calls can then run concurrently without
+            # touching PyMuPDF objects from worker threads.
+            for source_page in source_document:
                 text = source_page.get_text("text").strip()
                 if not text:
+                    page_chunks.append([])
                     continue
 
                 found_text = True
-                chunks = self._chunk_text(text, max_chars=450)
-                translated_parts: List[str] = []
-                for idx, chunk in enumerate(chunks):
-                    if idx > 0:
-                        time.sleep(0.1)
-                    translated_parts.append(self.translate_text(chunk, source_lang, target_lang))
+                chunks = self._chunk_text(
+                    text, max_chars=settings.translation_chunk_chars
+                )
+                indexes = list(range(len(all_chunks), len(all_chunks) + len(chunks)))
+                page_chunks.append(indexes)
+                all_chunks.extend(chunks)
+
+            if not found_text:
+                raise TranslationFailedError(
+                    "No selectable text was found. Scanned PDFs require OCR, which is not configured yet."
+                )
+
+            translated_chunks = [""] * len(all_chunks)
+            worker_count = max(1, min(settings.translation_workers, len(all_chunks)))
+            with ThreadPoolExecutor(
+                max_workers=worker_count, thread_name_prefix="translation-chunk"
+            ) as executor:
+                futures = {
+                    executor.submit(
+                        self._translate_with_retries, chunk, source_lang, target_lang
+                    ): index
+                    for index, chunk in enumerate(all_chunks)
+                }
+                for completed, future in enumerate(as_completed(futures), start=1):
+                    translated_chunks[futures[future]] = future.result()
+                    if progress_callback:
+                        progress_callback(10 + int(completed / len(all_chunks) * 75))
+
+            for page_number, source_page in enumerate(source_document, start=1):
+                page = output.new_page(
+                    width=source_page.rect.width, height=source_page.rect.height
+                )
+                indexes = page_chunks[page_number - 1]
+                if not indexes:
+                    continue
+                translated_parts = [translated_chunks[index] for index in indexes]
                 translated = "\n\n".join(translated_parts)
                 html = (
                     "<div style='font-family: sans-serif; font-size: 11pt; line-height: 1.4;'>"
                     + escape(translated).replace("\n", "<br>")
                     + "</div>"
                 )
-                margin = min(36.0, source_page.rect.width / 4, source_page.rect.height / 4)
+                margin = min(
+                    36.0, source_page.rect.width / 4, source_page.rect.height / 4
+                )
                 target_rect = pymupdf.Rect(
                     source_page.rect.x0 + margin,
                     source_page.rect.y0 + margin,
@@ -259,14 +378,7 @@ class TranslationEngine:
                 )
                 page.insert_htmlbox(target_rect, html)
                 if progress_callback:
-                    # Translation is the expensive phase. Reserve the final 10%
-                    # for PDF reconstruction and serialization.
-                    progress_callback(10 + int(page_number / page_count * 80))
-
-            if not found_text:
-                raise TranslationFailedError(
-                    "No selectable text was found. Scanned PDFs require OCR, which is not configured yet."
-                )
+                    progress_callback(85 + int(page_number / page_count * 10))
             if progress_callback:
                 progress_callback(95)
             return cast(bytes, output.tobytes(garbage=4, deflate=True))

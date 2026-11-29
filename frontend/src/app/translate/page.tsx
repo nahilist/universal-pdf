@@ -37,6 +37,8 @@ const languages = [
   ["ar", "Arabic"],
 ] as const;
 
+class FatalPollingError extends Error {}
+
 export default function TranslatePage() {
   const { getToken } = useAuth();
   const [state, setState] = useState<UploadState>("idle");
@@ -141,35 +143,55 @@ export default function TranslatePage() {
         download_url?: string;
         error_message?: string;
       };
-      let pollCount = 0;
+      let consecutivePollErrors = 0;
       while (job.status !== "COMPLETED") {
         if (job.status === "FAILED")
           throw new Error(job.error_message ?? "Translation failed.");
-        pollCount += 1;
-        if (pollCount > 300) {
-          throw new Error("Translation took too long to complete. Please try again.");
-        }
         await new Promise((resolve) => setTimeout(resolve, 1000));
         const statusHeaders: HeadersInit = {};
         if (token) {
           statusHeaders["Authorization"] = `Bearer ${token}`;
         }
-        const response = await fetch(`${apiUrl}/api/v1/jobs/${job.id}`, {
-          headers: statusHeaders,
-          signal: createRequestSignal(controller.signal, 15_000),
-          cache: "no-store",
-        });
-        if (!response.ok)
-          throw new Error(
-            await getApiError(response, "Could not read translation progress."),
+        try {
+          const response = await fetch(`${apiUrl}/api/v1/jobs/${job.id}`, {
+            headers: statusHeaders,
+            signal: createRequestSignal(controller.signal, 15_000),
+            cache: "no-store",
+          });
+          if (!response.ok) {
+            const message = await getApiError(
+              response,
+              "Could not read translation progress.",
+            );
+            if (response.status === 404) throw new FatalPollingError(message);
+            throw new Error(message);
+          }
+          job = await response.json();
+          consecutivePollErrors = 0;
+          setProgress((current) => Math.max(current, job.progress));
+        } catch (pollError) {
+          if (
+            controller.signal.aborted ||
+            pollError instanceof FatalPollingError
+          ) {
+            throw pollError;
+          }
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors >= 10) throw pollError;
+          await new Promise((resolve) =>
+            setTimeout(
+              resolve,
+              Math.min(1000 * 2 ** consecutivePollErrors, 10_000),
+            ),
           );
-        job = await response.json();
-        setProgress((current) => Math.max(current, job.progress));
+        }
       }
       if (!job.download_url)
         throw new Error("The server did not provide a download link.");
       setProgress(100);
-      setDownloadUrl(apiUrl ? `${apiUrl}${job.download_url}` : job.download_url);
+      setDownloadUrl(
+        apiUrl ? `${apiUrl}${job.download_url}` : job.download_url,
+      );
       setState("success");
     } catch (error) {
       if (controller.signal.aborted) return;
